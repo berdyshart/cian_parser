@@ -1,270 +1,367 @@
 import os
+import random
 import re
 import time
-import random
+from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
+
 import pandas as pd
-from playwright.sync_api import sync_playwright
-
-# ==============================================================================
-# КОНФИГУРАЦИЯ И ТОЧНАЯ СЕТКА ГОРОДОВ
-# ==============================================================================
-LOCATIONS = {
-    "Новосибирск": ("novosibirsk", ""),
-    "Бердск": ("novosibirsk", "novosibirskaya-oblast-berdsk"),
-    "Кольцово": ("novosibirsk", "novosibirskaya-oblast-kolcovo-01306058"),
-    "Краснообск": ("novosibirsk",
-                   "novosibirskaya-oblast-novosibirskiy-rayon-krasnoobsk-01332373"),
-    "Омск": ("omsk", ""),
-    "Калачинск": ("omsk", "omskaya-oblast-kalachinsk"),
-    "Екатеринбург": ("ekb", ""),
-    "Верхняя Пышма": ("ekb", "sverdlovskaya-oblast-verhnyaya-pyshma"),
-    "Березовский": ("ekb", "sverdlovskaya-oblast-berezovskiy"),
-    "Первоуральск": ("ekb", "sverdlovskaya-oblast-pervouralsk"),
-    "Санкт-Петербург": ("spb", ""),
-    "Мурино": ("spb",
-               "leningradskaya-oblast-vsevolozhskiy-rayon-murino-01100288"),
-    "Кудрово": ("spb",
-                "leningradskaya-oblast-vsevolozhskiy-rayon-kudrovo-01100260"),
-    "Всеволожск": ("spb", "leningradskaya-oblast-vsevolozhsk"),
-    "Гатчина": ("spb", "leningradskaya-oblast-gatchina"),
-    "Москва": ("www", ""),
-    "Люберцы": ("lyubertsy", "moskovskaya-oblast-lyubercy"),
-    "Химки": ("khimki", "moskovskaya-oblast-himki"),
-    "Красногорск": ("krasnogorsk", "moskovskaya-oblast-krasnogorsk"),
-    "Троицк": ("www", "moskva-troick"),
-    "Королёв": ("korolev", "moskovskaya-oblast-korolev")
-}
-
-# Глубина сбора (30 страниц = до ~840 уникальных квартир на город)
-MAX_PAGES = 30
-
-OUTPUT_DIR = "cian_data_raw"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+from playwright.sync_api import Locator, Page, sync_playwright
 
 
-# ==============================================================================
-# ФУНКЦИЯ ИЗВЛЕЧЕНИЯ ДАННЫХ С ЭКРАНА (С РЕАЛЬНЫМИ КОМНАТАМИ И РАБОЧЕЙ ССЫЛКОЙ)
-# ==============================================================================
-def extract_offers_from_page(page, current_date_str, city_name, deal,
-                             global_seen_ids):
-    try:
-        page.wait_for_selector(
-            'a[href*="/rent/flat/"], a[href*="/sale/flat/"]', timeout=10000)
-    except Exception:
-        return []
+@dataclass(frozen=True)
+class ScraperConfig:
+    output_dir: str = "cian_data_raw"
+    max_pages: int = 30
+    sale_weekday: int = 4  # 0=Пн, 1=Вт, 2=Ср, 3=Чт, 4=Пт, 5=Сб, 6=Вс
+    viewport_width: int = 1366
+    viewport_height: int = 768
+    warmup_timeout_ms: int = 30000
+    page_timeout_ms: int = 25000
+    cards_selector_timeout_ms: int = 10000
+    captcha_wait_sec: int = 25
+    min_city_delay_sec: float = 2.0
+    max_city_delay_sec: float = 4.0
 
-    links = page.locator(
-        'a[href*="/rent/flat/"], a[href*="/sale/flat/"]').all()
-    results = []
+    locations: dict[str, tuple[str, str]] = field(default_factory=lambda: {
+        "Новосибирск": ("novosibirsk", ""),
+        "Бердск": ("novosibirsk", "novosibirskaya-oblast-berdsk"),
+        "Кольцово": ("novosibirsk", "novosibirskaya-oblast-kolcovo-01306058"),
+        "Краснообск": (
+            "novosibirsk",
+            "novosibirskaya-oblast-novosibirskiy-rayon-krasnoobsk-01332373",
+        ),
+        "Омск": ("omsk", ""),
+        "Калачинск": ("omsk", "omskaya-oblast-kalachinsk"),
+        "Екатеринбург": ("ekb", ""),
+        "Верхняя Пышма": ("ekb", "sverdlovskaya-oblast-verhnyaya-pyshma"),
+        "Березовский": ("ekb", "sverdlovskaya-oblast-berezovskiy"),
+        "Первоуральск": ("ekb", "sverdlovskaya-oblast-pervouralsk"),
+        "Санкт-Петербург": ("spb", ""),
+        "Мурино": (
+            "spb",
+            "leningradskaya-oblast-vsevolozhskiy-rayon-murino-01100288",
+        ),
+        "Кудрово": (
+            "spb",
+            "leningradskaya-oblast-vsevolozhskiy-rayon-kudrovo-01100260",
+        ),
+        "Всеволожск": ("spb", "leningradskaya-oblast-vsevolozhsk"),
+        "Гатчина": ("spb", "leningradskaya-oblast-gatchina"),
+        "Москва": ("www", ""),
+        "Люберцы": ("lyubertsy", "moskovskaya-oblast-lyubercy"),
+        "Химки": ("khimki", "moskovskaya-oblast-himki"),
+        "Красногорск": ("krasnogorsk", "moskovskaya-oblast-krasnogorsk"),
+        "Троицк": ("www", "moskva-troick"),
+        "Королёв": ("korolev", "moskovskaya-oblast-korolev"),
+    })
 
-    for link in links:
+
+class OfferCardExtractor:
+    """Извлекает базовые поля объявлений со страницы выдачи ЦИАН."""
+
+    OFFER_LINK_SELECTOR = 'a[href*="/rent/flat/"], a[href*="/sale/flat/"]'
+
+    def __init__(self, timeout_ms: int) -> None:
+        self.timeout_ms = timeout_ms
+
+    def _find_card_text(self, link: Locator) -> str:
+        card = link
+        for _ in range(8):
+            parent = card.locator("..")
+            if parent.count() == 0:
+                break
+            text = parent.inner_text()
+            if "₽" in text and "м²" in text:
+                return text
+            card = parent
+        return ""
+
+    def _parse_price(self, lines: list[str]) -> int | None:
+        for line in lines:
+            if "₽" in line and (
+                "/мес" in line
+                or "млн" in line
+                or "тыс" in line
+                or re.search(r"\d\s*₽", line)
+            ):
+                price_match = re.search(r"([\d\s]+)\s*₽", line)
+                if price_match:
+                    digits = re.sub(r"\D", "", price_match.group(1))
+                    if digits:
+                        return int(digits)
+        return None
+
+    def _parse_title_metrics(
+        self, title_line: str
+    ) -> tuple[int | None, float | None, int | None, int | None]:
+        rooms: int | None = None
+        if "студия" in title_line.lower():
+            rooms = 0
+        else:
+            room_match = re.search(r"(\d+)-комн", title_line.lower())
+            if room_match:
+                rooms = int(room_match.group(1))
+
+        area_match = re.search(r"([\d,]+)\s*м²", title_line)
+        total_area = float(area_match.group(1).replace(",", ".")) if area_match else None
+
+        floor_match = re.search(r"(\d+)/(\d+)\s*этаж", title_line)
+        floor = int(floor_match.group(1)) if floor_match else None
+        floors_count = int(floor_match.group(2)) if floor_match else None
+
+        return rooms, total_area, floor, floors_count
+
+    def _parse_address(self, lines: list[str], city_name: str) -> str:
+        markers = (city_name, "ул.", "просп.", "р-н", "ш.")
+        return next((line for line in lines if any(m in line for m in markers)), "")
+
+    def _build_clean_url(self, deal: str, cian_id: str) -> str:
+        deal_part = "rent" if deal == "rent_long" else "sale"
+        return f"https://www.cian.ru/{deal_part}/flat/{cian_id}/"
+
+    def _parse_single_link(
+        self,
+        link: Locator,
+        current_date_str: str,
+        city_name: str,
+        deal: str,
+        global_seen_ids: set[str],
+    ) -> dict[str, Any] | None:
+        url = link.get_attribute("href")
+        if not url:
+            return None
+
+        id_match = re.search(r"/(?:rent|sale)/flat/(\d+)", url)
+        if not id_match:
+            return None
+
+        cian_id = id_match.group(1)
+        if cian_id in global_seen_ids:
+            return None
+
+        card_text = self._find_card_text(link)
+        if not card_text:
+            return None
+
+        global_seen_ids.add(cian_id)
+        lines = [line.strip() for line in card_text.split("\n") if line.strip()]
+
+        price = self._parse_price(lines)
+        title_line = next((line for line in lines if "м²" in line), "")
+        rooms, total_area, floor, floors_count = self._parse_title_metrics(title_line)
+        address_line = self._parse_address(lines, city_name)
+
+        return {
+            "parsing_date": current_date_str,
+            "city": city_name,
+            "deal_type": deal,
+            "cian_id": cian_id,
+            "price": price,
+            "rooms": rooms,
+            "total_area": total_area,
+            "floor": floor,
+            "floors_count": floors_count,
+            "address": address_line,
+            "url": self._build_clean_url(deal, cian_id),
+        }
+
+    def extract_from_page(
+        self,
+        page: Page,
+        current_date_str: str,
+        city_name: str,
+        deal: str,
+        global_seen_ids: set[str],
+    ) -> list[dict[str, Any]]:
         try:
-            url = link.get_attribute("href")
-            if not url:
-                continue
-
-            id_match = re.search(r'/(?:rent|sale)/flat/(\d+)', url)
-            if not id_match:
-                continue
-
-            cian_id = id_match.group(1)
-            # Отсекаем дубликаты (включая рекламные ТОП-объявления, повторяющиеся на страницах)
-            if cian_id in global_seen_ids:
-                continue
-
-            card = link
-            card_text = ""
-            for _ in range(8):
-                parent = card.locator("..")
-                if parent.count() == 0:
-                    break
-                text = parent.inner_text()
-                if '₽' in text and 'м²' in text:
-                    card_text = text
-                    break
-                card = parent
-
-            if not card_text:
-                continue
-
-            global_seen_ids.add(cian_id)
-            lines = [line.strip() for line in card_text.split('\n') if
-                     line.strip()]
-
-            # 1. Цена
-            price = None
-            for l in lines:
-                if '₽' in l and (
-                        '/мес' in l or 'млн' in l or 'тыс' in l or re.search(
-                        r'\d\s*₽', l)):
-                    price_match = re.search(r'([\d\s]+)\s*₽', l)
-                    if price_match:
-                        digits = re.sub(r'\D', '', price_match.group(1))
-                        if digits:
-                            price = int(digits)
-                            break
-
-            # 2. Заголовок: извлекаем реальное кол-во комнат, площадь и этаж
-            title_line = next((l for l in lines if 'м²' in l), "")
-
-            rooms = None
-            if 'студия' in title_line.lower():
-                rooms = 0
-            else:
-                room_match = re.search(r'(\d+)-комн', title_line.lower())
-                if room_match:
-                    rooms = int(room_match.group(1))
-
-            area_match = re.search(r'([\d,]+)\s*м²', title_line)
-            total_area = float(
-                area_match.group(1).replace(',', '.')) if area_match else None
-
-            floor_match = re.search(r'(\d+)/(\d+)\s*этаж', title_line)
-            floor = int(floor_match.group(1)) if floor_match else None
-            floors_count = int(floor_match.group(2)) if floor_match else None
-
-            # 3. Адрес
-            address_line = next((l for l in lines if
-                                 city_name in l or 'ул.' in l or 'просп.' in l or 'р-н' in l or 'ш.' in l),
-                                "")
-
-            # 4. Гарантированно правильная ссылка со слэшем
-            deal_part = "rent" if deal == "rent_long" else "sale"
-            clean_url = "/".join(
-                ["https:/", "www.cian.ru", deal_part, "flat", str(cian_id),
-                 ""])
-
-            results.append({
-                "parsing_date": current_date_str,
-                "city": city_name,
-                "deal_type": deal,
-                "cian_id": cian_id,
-                "price": price,
-                "rooms": rooms,
-                "total_area": total_area,
-                "floor": floor,
-                "floors_count": floors_count,
-                "address": address_line,
-                "url": clean_url
-            })
+            page.wait_for_selector(
+                self.OFFER_LINK_SELECTOR, timeout=self.timeout_ms
+            )
         except Exception:
-            continue
+            return []
 
-    return results
+        results: list[dict[str, Any]] = []
+        for link in page.locator(self.OFFER_LINK_SELECTOR).all():
+            try:
+                offer = self._parse_single_link(
+                    link, current_date_str, city_name, deal, global_seen_ids
+                )
+                if offer:
+                    results.append(offer)
+            except Exception:
+                continue
+
+        return results
 
 
-# ==============================================================================
-# ОСНОВНОЙ ЦИКЛ СБОРА
-# ==============================================================================
-def run_parsing():
-    current_date_str = datetime.now().strftime("%Y-%m-%d")
-    current_day_of_week = datetime.now().weekday()  # 2 = Среда
+class CianCatalogScraper:
+    """Сборщик базовых списков объявлений по городам и типам сделок."""
 
-    deal_types = ["rent_long"]
-    if current_day_of_week == 2:
+    def __init__(self, config: ScraperConfig | None = None) -> None:
+        self.config = config or ScraperConfig()
+        self.extractor = OfferCardExtractor(self.config.cards_selector_timeout_ms)
+        os.makedirs(self.config.output_dir, exist_ok=True)
+
+    def _get_deal_types(self, current_date_str: str, weekday: int) -> list[str]:
+        deal_types = ["rent_long"]
+        if weekday == self.config.sale_weekday:
+            print(
+                f"🔥 Сегодня день расширенного сбора ({current_date_str}). "
+                f"Собираем: АРЕНДА + ПОКУПКА."
+            )
+            deal_types.append("sale")
+        else:
+            print(f"📅 Обычный день ({current_date_str}). Собираем только АРЕНДУ.")
+        return deal_types
+
+    def _build_start_url(self, deal: str, subdomain: str, city_slug: str) -> str:
+        action_slug = "snyat-kvartiru" if deal == "rent_long" else "kupit-kvartiru"
+        suffix = f"-{city_slug}" if city_slug else ""
+        return f"https://{subdomain}.cian.ru/{action_slug}{suffix}/"
+
+    def _has_captcha(self, page: Page) -> bool:
+        return page.locator('form[action*="captcha"], #captcha').count() > 0
+
+    def _go_to_next_page(self, page: Page, page_num: int) -> bool:
+        next_btn = page.locator(
+            f'a:has-text("Дальше"), a[href*="p={page_num + 1}"]'
+        ).first
+        if next_btn.count() == 0:
+            return False
+
+        try:
+            first_link = page.locator(OfferCardExtractor.OFFER_LINK_SELECTOR).first
+            first_href_before = first_link.get_attribute("href")
+
+            next_btn.scroll_into_view_if_needed()
+            time.sleep(random.uniform(1.0, 1.5))
+            next_btn.click()
+
+            for _ in range(16):
+                time.sleep(0.5)
+                current_first_href = page.locator(
+                    OfferCardExtractor.OFFER_LINK_SELECTOR
+                ).first.get_attribute("href")
+                if current_first_href != first_href_before:
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def _save_city_offers(
+        self, offers: list[dict[str, Any]], city_name: str, filename: str
+    ) -> None:
+        if not offers:
+            return
+        file_path = os.path.join(self.config.output_dir, filename)
+        df = pd.DataFrame(offers)
+        df.to_csv(file_path, index=False, encoding="utf-8-sig")
         print(
-            f"🔥 Сегодня среда ({current_date_str}). Собираем: АРЕНДА + ПОКУПКА.")
-        deal_types.append("sale")
-    else:
-        print(f"📅 Обычный день ({current_date_str}). Собираем только АРЕНДУ.")
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=False,
-            args=["--disable-blink-features=AutomationControlled"]
+            f"💾 Город {city_name} сохранен: {len(offers)} уникальных квартир в {filename}"
         )
-        context = browser.new_context(viewport={"width": 1366, "height": 768})
-        page = context.new_page()
 
-        print("🌐 Инициализация браузера и прогрев сессии...")
-        page.goto("https://cian.ru", wait_until="domcontentloaded",
-                  timeout=30000)
-        time.sleep(3)
+    def _scrape_city(
+        self,
+        page: Page,
+        current_date_str: str,
+        city_name: str,
+        subdomain: str,
+        city_slug: str,
+        deal: str,
+    ) -> None:
+        print(f"\n📍 Город: {city_name} [{deal.upper()}]")
+        filename = f"{current_date_str}_{city_name.lower()}_{deal}.csv"
+        start_url = self._build_start_url(deal, subdomain, city_slug)
 
-        for deal in deal_types:
-            action_slug = "snyat-kvartiru" if deal == "rent_long" else "kupit-kvartiru"
+        try:
+            page.goto(
+                start_url,
+                wait_until="domcontentloaded",
+                timeout=self.config.page_timeout_ms,
+            )
+        except Exception as exc:
+            print(f"  ❌ Ошибка открытия {start_url}: {exc}")
+            return
 
-            for city_name, (subdomain, city_slug) in LOCATIONS.items():
-                print(f"\n📍 Город: {city_name} [{deal.upper()}]")
-                filename = f"{current_date_str}_{city_name.lower()}_{deal}.csv"
-                file_path = os.path.join(OUTPUT_DIR, filename)
+        global_seen_ids: set[str] = set()
+        city_offers: list[dict[str, Any]] = []
 
-                suffix = f"-{city_slug}" if city_slug else ""
-                start_url = f"https://{subdomain}.cian.ru/{action_slug}{suffix}/"
+        for page_num in range(1, self.config.max_pages + 1):
+            offers = self.extractor.extract_from_page(
+                page, current_date_str, city_name, deal, global_seen_ids
+            )
 
-                try:
-                    page.goto(start_url, wait_until="domcontentloaded",
-                              timeout=25000)
-                except Exception as e:
-                    print(f"  ❌ Ошибка открытия {start_url}: {e}")
-                    continue
+            if not offers and page_num == 1 and self._has_captcha(page):
+                print(
+                    f"  ⚠️ Капча! Решите её в браузере "
+                    f"(ждем {self.config.captcha_wait_sec} сек)..."
+                )
+                time.sleep(self.config.captcha_wait_sec)
+                offers = self.extractor.extract_from_page(
+                    page, current_date_str, city_name, deal, global_seen_ids
+                )
 
-                # Множество для контроля уникальности ID внутри всего города
-                global_seen_ids = set()
-                city_offers = []
+            if offers:
+                city_offers.extend(offers)
+                print(
+                    f"  ↳ Стр. {page_num}: +{len(offers)} уникальных шт. "
+                    f"(Всего по городу: {len(city_offers)})"
+                )
+            else:
+                print(f"  ↳ Стр. {page_num}: новых объявлений нет.")
 
-                for page_num in range(1, MAX_PAGES + 1):
-                    offers = extract_offers_from_page(page, current_date_str,
-                                                      city_name, deal,
-                                                      global_seen_ids)
+            if page_num < self.config.max_pages and self._go_to_next_page(page, page_num):
+                continue
+            break
 
-                    if not offers and page_num == 1:
-                        if page.locator(
-                                'form[action*="captcha"], #captcha').count() > 0:
-                            print(
-                                "  ⚠️ Капча! Решите её в браузере (ждем 25 сек)...")
-                            time.sleep(25)
-                            offers = extract_offers_from_page(page,
-                                                              current_date_str,
-                                                              city_name, deal,
-                                                              global_seen_ids)
+        self._save_city_offers(city_offers, city_name, filename)
+        time.sleep(
+            random.uniform(
+                self.config.min_city_delay_sec, self.config.max_city_delay_sec
+            )
+        )
 
-                    if offers:
-                        city_offers.extend(offers)
-                        print(
-                            f"  ↳ Стр. {page_num}: +{len(offers)} уникальных шт. (Всего по городу: {len(city_offers)})")
-                    else:
-                        print(f"  ↳ Стр. {page_num}: новых объявлений нет.")
+    def run(self) -> None:
+        now = datetime.now()
+        current_date_str = now.strftime("%Y-%m-%d")
+        deal_types = self._get_deal_types(current_date_str, now.weekday())
 
-                    # Ищем кнопку перехода на следующую страницу ("Дальше" или номер страницы)
-                    next_btn = page.locator(
-                        'a:has-text("Дальше"), a[href*="p=' + str(
-                            page_num + 1) + '"]').first
-                    if next_btn.count() > 0 and page_num < MAX_PAGES:
-                        try:
-                            # Запоминаем текст первой ссылки до клика
-                            first_href_before = page.locator(
-                                'a[href*="/rent/flat/"], a[href*="/sale/flat/"]').first.get_attribute(
-                                "href")
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=False,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            context = browser.new_context(
+                viewport={
+                    "width": self.config.viewport_width,
+                    "height": self.config.viewport_height,
+                }
+            )
+            page = context.new_page()
 
-                            next_btn.scroll_into_view_if_needed()
-                            time.sleep(random.uniform(1.0, 1.5))
-                            next_btn.click()
+            print("🌐 Инициализация браузера и прогрев сессии...")
+            page.goto(
+                "https://cian.ru",
+                wait_until="domcontentloaded",
+                timeout=self.config.warmup_timeout_ms,
+            )
+            time.sleep(3)
 
-                            # Ждем до 8 секунд, пока список квартир на экране реально не обновится
-                            for _ in range(16):
-                                time.sleep(0.5)
-                                current_first_href = page.locator(
-                                    'a[href*="/rent/flat/"], a[href*="/sale/flat/"]').first.get_attribute(
-                                    "href")
-                                if current_first_href != first_href_before:
-                                    break
-                        except Exception:
-                            break
-                    else:
-                        break
+            for deal in deal_types:
+                for city_name, (subdomain, city_slug) in self.config.locations.items():
+                    self._scrape_city(
+                        page, current_date_str, city_name, subdomain, city_slug, deal
+                    )
 
-                if city_offers:
-                    df = pd.DataFrame(city_offers)
-                    df.to_csv(file_path, index=False, encoding="utf-8-sig")
-                    print(
-                        f"💾 Город {city_name} сохранен: {len(city_offers)} уникальных квартир в {filename}")
+            browser.close()
 
-                time.sleep(random.uniform(2.0, 4.0))
+        print("\n🎉 Сбор базовых списков полностью завершен!")
 
-        browser.close()
-    print("\n🎉 Сбор базовых списков полностью завершен!")
+
+def run_parsing() -> None:
+    CianCatalogScraper().run()
 
 
 if __name__ == "__main__":
