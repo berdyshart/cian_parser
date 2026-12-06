@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pandas as pd
 from playwright.sync_api import Locator, Page, sync_playwright
@@ -221,34 +222,72 @@ class CianCatalogScraper:
         suffix = f"-{city_slug}" if city_slug else ""
         return f"https://{subdomain}.cian.ru/{action_slug}{suffix}/"
 
+    def _build_page_url(self, current_url: str, target_page: int) -> str:
+        parts = urlsplit(current_url)
+        query_params = dict(parse_qsl(parts.query, keep_blank_values=True))
+        query_params["p"] = str(target_page)
+        new_query = urlencode(query_params)
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
     def _has_captcha(self, page: Page) -> bool:
         return page.locator('form[action*="captcha"], #captcha').count() > 0
 
-    def _go_to_next_page(self, page: Page, page_num: int) -> bool:
+    def _get_first_offer_href(self, page: Page) -> str | None:
+        links = page.locator(OfferCardExtractor.OFFER_LINK_SELECTOR)
+        if links.count() == 0:
+            return None
+        return links.first.get_attribute("href")
+
+    def _go_to_next_page(self, page: Page, current_page_num: int) -> bool:
+        next_page_num = current_page_num + 1
+        first_href_before = self._get_first_offer_href(page)
+        url_before = page.url
+
+        # 1. Приоритет: клик по кнопке/ссылке пагинации на самой странице
         next_btn = page.locator(
-            f'a:has-text("Дальше"), a[href*="p={page_num + 1}"]'
+            f'a[data-mark="PaginationNext"], a:has-text("Дальше"), '
+            f'button:has-text("Дальше"), a[href*="p={next_page_num}"], '
+            f'nav a:has-text("{next_page_num}")'
         ).first
-        if next_btn.count() == 0:
-            return False
 
+        if next_btn.count() > 0:
+            try:
+                next_btn.scroll_into_view_if_needed()
+                time.sleep(random.uniform(1.0, 1.8))
+                next_btn.click()
+
+                for _ in range(20):
+                    time.sleep(0.5)
+                    current_first_href = self._get_first_offer_href(page)
+                    if (
+                        current_first_href
+                        and current_first_href != first_href_before
+                    ) or page.url != url_before:
+                        page.wait_for_selector(
+                            OfferCardExtractor.OFFER_LINK_SELECTOR,
+                            timeout=self.config.cards_selector_timeout_ms,
+                        )
+                        return True
+            except Exception:
+                pass
+
+        # 2. Запасной вариант: переход по URL с параметром p=N
+        target_url = self._build_page_url(url_before, next_page_num)
         try:
-            first_link = page.locator(OfferCardExtractor.OFFER_LINK_SELECTOR).first
-            first_href_before = first_link.get_attribute("href")
-
-            next_btn.scroll_into_view_if_needed()
-            time.sleep(random.uniform(1.0, 1.5))
-            next_btn.click()
-
-            for _ in range(16):
-                time.sleep(0.5)
-                current_first_href = page.locator(
-                    OfferCardExtractor.OFFER_LINK_SELECTOR
-                ).first.get_attribute("href")
-                if current_first_href != first_href_before:
-                    return True
-            return False
+            time.sleep(random.uniform(1.0, 1.8))
+            page.goto(
+                target_url,
+                wait_until="domcontentloaded",
+                timeout=self.config.page_timeout_ms,
+            )
+            page.wait_for_selector(
+                OfferCardExtractor.OFFER_LINK_SELECTOR,
+                timeout=self.config.cards_selector_timeout_ms,
+            )
+            return self._get_first_offer_href(page) != first_href_before
         except Exception:
             return False
+
 
     def _save_city_offers(
         self, offers: list[dict[str, Any]], city_name: str, filename: str
@@ -287,13 +326,14 @@ class CianCatalogScraper:
 
         global_seen_ids: set[str] = set()
         city_offers: list[dict[str, Any]] = []
+        consecutive_empty_pages = 0
 
         for page_num in range(1, self.config.max_pages + 1):
             offers = self.extractor.extract_from_page(
                 page, current_date_str, city_name, deal, global_seen_ids
             )
 
-            if not offers and page_num == 1 and self._has_captcha(page):
+            if not offers and self._has_captcha(page):
                 print(
                     f"  ⚠️ Капча! Решите её в браузере "
                     f"(ждем {self.config.captcha_wait_sec} сек)..."
@@ -304,17 +344,23 @@ class CianCatalogScraper:
                 )
 
             if offers:
+                consecutive_empty_pages = 0
                 city_offers.extend(offers)
                 print(
                     f"  ↳ Стр. {page_num}: +{len(offers)} уникальных шт. "
                     f"(Всего по городу: {len(city_offers)})"
                 )
             else:
+                consecutive_empty_pages += 1
                 print(f"  ↳ Стр. {page_num}: новых объявлений нет.")
+                if consecutive_empty_pages >= 3:
+                    print("  ℹ️ Несколько страниц подряд без новых объявлений — завершаем город.")
+                    break
 
-            if page_num < self.config.max_pages and self._go_to_next_page(page, page_num):
-                continue
-            break
+            if page_num < self.config.max_pages:
+                if not self._go_to_next_page(page, page_num):
+                    print("  ℹ️ Следующая страница недоступна или достигнут конец выдачи.")
+                    break
 
         self._save_city_offers(city_offers, city_name, filename)
         time.sleep(
