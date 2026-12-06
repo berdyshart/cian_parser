@@ -4,6 +4,7 @@ import random
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
@@ -14,17 +15,16 @@ from playwright.sync_api import Page, sync_playwright
 class ParserConfig:
     raw_dir: str = "cian_data_raw"
     full_dir: str = "cian_data_full"
+    global_log_file: str = "processed_offers_log.csv"
     viewport_width: int = 1366
     viewport_height: int = 768
     goto_timeout_ms: int = 25000
     warmup_timeout_ms: int = 30000
     selector_timeout_ms: int = 8000
-    captcha_wait_sec: int = 60
+    captcha_wait_sec: int = 30
     batch_size: int = 10
     min_delay_sec: float = 2.5
     max_delay_sec: float = 4.5
-    locale: str = "ru-RU"
-
 
     field_mapping: dict[str, str] = field(default_factory=lambda: {
         "Общая площадь": "total_area_detail",
@@ -59,6 +59,68 @@ class ParserConfig:
     })
 
 
+class ProcessedOffersRegistry:
+    """Общий лог всех объявлений, по которым уже проводился сбор деталей."""
+
+    LOG_COLUMNS = ["cian_id", "deal_type", "city", "status", "source_file", "parsed_at"]
+
+    def __init__(self, log_path: str) -> None:
+        self.log_path = log_path
+        self._pending_records: list[dict[str, str]] = []
+        self._done_ids: set[str] = set()
+        self._load_existing()
+
+    def _load_existing(self) -> None:
+        if not os.path.exists(self.log_path):
+            return
+        df_log = pd.read_csv(self.log_path, dtype={"cian_id": str})
+        if df_log.empty or "cian_id" not in df_log.columns:
+            return
+
+        if "status" in df_log.columns:
+            completed = df_log[df_log["status"].isin(["ok", "no_data"])]
+            self._done_ids = set(completed["cian_id"].dropna().astype(str))
+        else:
+            self._done_ids = set(df_log["cian_id"].dropna().astype(str))
+
+    def is_already_processed(self, cian_id: str) -> bool:
+        return cian_id in self._done_ids
+
+    def record(
+        self,
+        cian_id: str,
+        status: str,
+        source_file: str,
+        deal_type: str = "",
+        city: str = "",
+        mark_as_done: bool = True,
+    ) -> None:
+        self._pending_records.append({
+            "cian_id": cian_id,
+            "deal_type": deal_type,
+            "city": city,
+            "status": status,
+            "source_file": source_file,
+            "parsed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        })
+        if mark_as_done:
+            self._done_ids.add(cian_id)
+
+    def flush(self) -> None:
+        if not self._pending_records:
+            return
+        df_new = pd.DataFrame(self._pending_records, columns=self.LOG_COLUMNS)
+        write_header = not os.path.exists(self.log_path)
+        df_new.to_csv(
+            self.log_path,
+            mode="a",
+            header=write_header,
+            index=False,
+            encoding="utf-8-sig",
+        )
+        self._pending_records.clear()
+
+
 class CianOfferDetailsParser:
     """Парсер детальных характеристик со страницы отдельного объявления ЦИАН."""
 
@@ -79,25 +141,8 @@ class CianOfferDetailsParser:
             details[col] = None
         return details
 
-
     def _has_captcha(self, page: Page) -> bool:
-        try:
-            url = page.url.lower()
-            title = page.title().lower()
-            if "cian-captcha" in url or "captcha" in url or "captcha" in title:
-                return True
-
-            if page.locator(
-                    'iframe[src*="smartcaptcha"], iframe[src*="captcha"]').count() > 0:
-                return True
-
-            body_text = page.locator("body").inner_text().lower()
-            markers = ("i'm not a robot", "press to continue", "smartcaptcha",
-                       "не робот", "вы робот")
-            return any(m in body_text for m in markers)
-        except Exception:
-            return False
-
+        return page.locator('form[action*="captcha"], #captcha').count() > 0
 
     def _extract_coordinates(self, html: str) -> tuple[float | None, float | None]:
         lat_match = re.search(r'"lat"\s*:\s*(5\d\.\d+|4\d\.\d+|6\d\.\d+)', html)
@@ -175,21 +220,12 @@ class CianOfferDetailsParser:
                 wait_until="domcontentloaded",
                 timeout=self.config.goto_timeout_ms,
             )
-            time.sleep(1.2)
-            if self._has_captcha(page):
-                return "CAPTCHA"
-
             try:
-                page.wait_for_selector("h1",
-                                       timeout=self.config.selector_timeout_ms)
+                page.wait_for_selector("h1", timeout=self.config.selector_timeout_ms)
             except Exception:
                 return "CAPTCHA" if self._has_captcha(page) else details
 
-            if self._has_captcha(page):
-                return "CAPTCHA"
-
             html = page.content()
-
             lat, lng = self._extract_coordinates(html)
             details["latitude"] = lat
             details["longitude"] = lng
@@ -205,111 +241,119 @@ class CianOfferDetailsParser:
 
 
 class CianDetailsEnricher:
-    """Оркестратор дообогащения CSV-файлов детальными данными объявлений."""
+    """Оркестратор дообогащения CSV-файлов с общим логом обработанных ID."""
 
     def __init__(self, config: ParserConfig | None = None) -> None:
         self.config = config or ParserConfig()
         self.offer_parser = CianOfferDetailsParser(self.config)
         os.makedirs(self.config.full_dir, exist_ok=True)
+        log_path = os.path.join(self.config.full_dir, self.config.global_log_file)
+        self.registry = ProcessedOffersRegistry(log_path)
 
     def _get_raw_files(self) -> list[str]:
         pattern = os.path.join(self.config.raw_dir, "*.csv")
         return sorted(glob.glob(pattern))
 
-    def _load_processed_ids(self, full_file_path: str) -> set[str]:
-        if not os.path.exists(full_file_path):
-            return set()
-        df_existing = pd.read_csv(full_file_path)
-        if "cian_id" not in df_existing.columns:
-            return set()
-        return set(df_existing["cian_id"].astype(str))
-
     def _append_batch(self, rows: list[dict[str, Any]], full_file_path: str) -> None:
-        if not rows:
-            return
-        df_batch = pd.DataFrame(rows)
-        write_header = not os.path.exists(full_file_path)
-        df_batch.to_csv(
-            full_file_path,
-            mode="a",
-            header=write_header,
-            index=False,
-            encoding="utf-8-sig",
-        )
+        if rows:
+            df_batch = pd.DataFrame(rows)
+            write_header = not os.path.exists(full_file_path)
+            df_batch.to_csv(
+                full_file_path,
+                mode="a",
+                header=write_header,
+                index=False,
+                encoding="utf-8-sig",
+            )
+        self.registry.flush()
 
-    def _handle_captcha(self, page: Page, url: str) -> dict[str, Any] | None:
+    def _handle_captcha(self, page: Page, url: str) -> dict[str, Any] | str | None:
         print(
-            f"  ⚠️ Поймали Yandex SmartCaptcha! Пройдите её в окне браузера "
-            f"(ждем до {self.config.captcha_wait_sec} сек)..."
+            f"  ⚠️ Поймали капчу! Решите её в окне браузера "
+            f"(ждем {self.config.captcha_wait_sec} сек)..."
         )
-        solved = False
-        for _ in range(self.config.captcha_wait_sec):
-            time.sleep(1)
-            if not self.offer_parser._has_captcha(page) and page.locator("h1").count() > 0:
-                print("  ✅ Капча пройдена! Продолжаем сбор...")
-                solved = True
-                break
-
-        if not solved:
-            print("  ❌ Время ожидания капчи истекло. Сохраняем прогресс и останавливаемся.")
-            return None
-
+        time.sleep(self.config.captcha_wait_sec)
         retry_data = self.offer_parser.parse_offer(page, url)
-        return None if retry_data == "CAPTCHA" else retry_data
+        if retry_data == "CAPTCHA":
+            print("  ❌ Капча не пройдена. Сохраняем прогресс и прерываемся.")
+            return None
+        return retry_data
 
-
-    def _is_empty_offer(self, details: dict[str, Any]) -> bool:
-        return not any([
-            details.get("exact_address"),
-            details.get("all_raw_specs"),
-            details.get("description"),
-        ])
-
-
-    def _process_file(self, page: Page, raw_file_path: str) -> bool:
-        """Возвращает True, если файл обработан штатно, и False — если прерван из-за капчи."""
+    def _process_file(self, page: Page, raw_file_path: str) -> None:
         base_name = os.path.basename(raw_file_path)
-        full_file_path = os.path.join(self.config.full_dir, base_name)
+        if base_name == self.config.global_log_file:
+            return
 
-        df_raw = pd.read_csv(raw_file_path)
+        full_file_path = os.path.join(self.config.full_dir, base_name)
+        df_raw = pd.read_csv(raw_file_path, dtype={"cian_id": str})
         if df_raw.empty or "url" not in df_raw.columns or "cian_id" not in df_raw.columns:
-            return True
+            return
 
         df_raw = df_raw.drop_duplicates(subset=["cian_id"]).reset_index(drop=True)
-        processed_ids = self._load_processed_ids(full_file_path)
+        pending_rows = [
+            row for _, row in df_raw.iterrows()
+            if not self.registry.is_already_processed(str(row["cian_id"]))
+        ]
 
         print(
             f"\n📂 Файл: {base_name} "
-            f"(Всего: {len(df_raw)}, уже скачано: {len(processed_ids)})"
+            f"(Всего: {len(df_raw)}, уже в общем логе: {len(df_raw) - len(pending_rows)}, "
+            f"к сбору: {len(pending_rows)})"
         )
+        if not pending_rows:
+            print("  ⏭️ Все объявления из файла уже собраны ранее, пропускаем.")
+            return
 
         batch_rows: list[dict[str, Any]] = []
-        total = len(df_raw)
-        interrupted_by_captcha = False
+        total = len(pending_rows)
+        stop_due_to_captcha = False
 
-        for idx, row in df_raw.iterrows():
+        for idx, row in enumerate(pending_rows, start=1):
             cian_id = str(row["cian_id"])
             url = str(row["url"])
-            if cian_id in processed_ids or not url.startswith("http"):
+            deal_type = str(row.get("deal_type", ""))
+            city = str(row.get("city", ""))
+
+            if not url.startswith("http"):
+                self.registry.record(
+                    cian_id=cian_id,
+                    status="invalid_url",
+                    source_file=base_name,
+                    deal_type=deal_type,
+                    city=city,
+                )
                 continue
 
-            print(f"  [{idx + 1}/{total}] Парсим ID {cian_id}...")
+            print(f"  [{idx}/{total}] Парсим ID {cian_id}...")
             extra_data = self.offer_parser.parse_offer(page, url)
 
             if extra_data == "CAPTCHA":
                 resolved_data = self._handle_captcha(page, url)
                 if resolved_data is None:
-                    interrupted_by_captcha = True
+                    self.registry.record(
+                        cian_id=cian_id,
+                        status="captcha_skipped",
+                        source_file=base_name,
+                        deal_type=deal_type,
+                        city=city,
+                        mark_as_done=False,
+                    )
+                    stop_due_to_captcha = True
                     break
                 extra_data = resolved_data
-
-            if self._is_empty_offer(extra_data):
-                print(f"  ⚠️ Пустая карточка ID {cian_id} (объявление снято или скрыто). Пропускаем.")
-                continue
 
             full_row = row.to_dict()
             full_row.update(extra_data)
             batch_rows.append(full_row)
+
+            has_details = any(v is not None for v in extra_data.values())
+            self.registry.record(
+                cian_id=cian_id,
+                status="ok" if has_details else "no_data",
+                source_file=base_name,
+                deal_type=deal_type,
+                city=city,
+            )
 
             if len(batch_rows) >= self.config.batch_size:
                 self._append_batch(batch_rows, full_file_path)
@@ -320,16 +364,12 @@ class CianDetailsEnricher:
 
             time.sleep(random.uniform(self.config.min_delay_sec, self.config.max_delay_sec))
 
-        if batch_rows:
-            self._append_batch(batch_rows, full_file_path)
-            print(f"    💾 Сохранен остаток ({len(batch_rows)} шт.).")
+        self._append_batch(batch_rows, full_file_path)
 
-        if not interrupted_by_captcha:
+        if not stop_due_to_captcha:
             print(
-                f"  ✅ Файл {base_name} полностью обогащен и сохранен в {self.config.full_dir}!"
+                f"  ✅ Файл {base_name} обработан и сохранен в {self.config.full_dir}!"
             )
-        return not interrupted_by_captcha
-
 
     def run(self) -> None:
         raw_files = self._get_raw_files()
@@ -349,8 +389,7 @@ class CianDetailsEnricher:
                 viewport={
                     "width": self.config.viewport_width,
                     "height": self.config.viewport_height,
-                },
-                locale=self.config.locale,
+                }
             )
             page = context.new_page()
 
@@ -363,13 +402,12 @@ class CianDetailsEnricher:
             time.sleep(3)
 
             for raw_file in raw_files:
-                if not self._process_file(page, raw_file):
-                    print("\n🛑 Сбор прерван из-за капчи. При следующем запуске скрипт продолжит с места остановки.")
-                    break
-            else:
-                print("\n🎉 Глубокий сбор всех характеристик завершен!")
+                self._process_file(page, raw_file)
 
             browser.close()
+
+        self.registry.flush()
+        print("\n🎉 Глубокий сбор всех характеристик завершен!")
 
 
 def run_details_enrichment() -> None:
